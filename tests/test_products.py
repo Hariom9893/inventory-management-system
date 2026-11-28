@@ -942,3 +942,613 @@ def test_concurrent_stock_out_does_not_oversell():
     history = history_response.get_json()
     assert len(history) == 1
     assert history[0]["quantity"] == 4
+
+
+
+def test_concurrent_stock_in_and_out_preserve_stock():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    app = create_app()
+    app.config["TESTING"] = True
+    barrier = Barrier(2)
+
+    client = app.test_client()
+
+    login_response = client.post(
+        "/login",
+        json={
+            "email": "admin@gmail.com",
+            "password": "admin123"
+        }
+    )
+    assert login_response.status_code == 200
+
+    token = login_response.get_json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    sku = f"CON-{uuid.uuid4().hex[:12]}"
+
+    product_response = client.post(
+        "/products",
+        headers=headers,
+        json={
+            "name": "Concurrent Stock Test",
+            "sku": sku,
+            "price": 100,
+            "current_stock": 5,
+            "low_stock_threshold": 2,
+            "category_id": None
+        }
+    )
+
+    assert product_response.status_code == 201
+    print("PRODUCT RESPONSE:", product_response.get_json())
+    product_id = product_response.get_json()["product"]["id"]
+    # Add initial stock of 5 using stock-in API
+    initial_stock_response = client.post(
+        f"/products/{product_id}/stock-in",
+        headers=headers,
+        json={"quantity": 5}
+    )
+
+    assert initial_stock_response.status_code == 200
+    assert initial_stock_response.get_json()["current_stock"] == 5
+    
+    def stock_in():
+        with app.test_client() as test_client:
+            barrier.wait()
+            return test_client.post(
+                f"/products/{product_id}/stock-in",
+                headers=headers,
+                json={"quantity": 3}
+            )
+
+    def stock_out():
+        with app.test_client() as test_client:
+            barrier.wait()
+            return test_client.post(
+                f"/products/{product_id}/stock-out",
+                headers=headers,
+                json={"quantity": 4}
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        in_future = executor.submit(stock_in)
+        out_future = executor.submit(stock_out)
+
+        in_response = in_future.result()
+        out_response = out_future.result()
+
+    assert in_response.status_code == 200, in_response.get_json()
+    assert out_response.status_code == 200, out_response.get_json()
+
+    final_response = app.test_client().get(
+        f"/products/{product_id}",
+        headers=headers
+    )
+
+    assert final_response.status_code == 200
+    assert final_response.get_json()["current_stock"] == 4
+
+
+
+
+# ==========================================
+# BILLING / SALES API TESTS
+# ==========================================
+
+from decimal import Decimal
+
+
+def billing_admin_login(client):
+    response = client.post(
+        "/login",
+        json={
+            "email": "admin@gmail.com",
+            "password": "admin123"
+        }
+    )
+
+    assert response.status_code == 200
+
+    token = response.get_json()["access_token"]
+
+    return {
+        "Authorization": f"Bearer {token}"
+    }
+
+
+def billing_create_customer(client, headers):
+    email = f"billing_{uuid.uuid4().hex[:8]}@example.com"
+
+    response = client.post(
+        "/customers",
+        headers=headers,
+        json={
+            "name": "Billing Test Customer",
+            "phone": f"9{uuid.uuid4().int % 1000000000:09d}",
+            "email": email,
+            "billing_address": "Indore, Madhya Pradesh"
+        }
+    )
+
+    assert response.status_code == 201, response.get_json()
+
+    # Customer ID fetch using the customers listing API
+    created_data = response.get_json()
+
+    customer = created_data.get("customer", created_data)
+
+    customer_id = (
+        customer.get("id")
+        or created_data.get("customer_id")
+    )
+
+    assert customer_id is not None, (
+        f"Customer ID missing from creation response: {created_data}"
+    )
+
+    return customer_id
+
+
+def billing_create_product(client, headers, price=100, stock=10):
+    response = client.post(
+        "/products",
+        headers=headers,
+        json={
+            "name": "Billing Test Product",
+            "sku": f"BILL-{uuid.uuid4().hex[:12]}",
+            "price": price,
+            "low_stock_threshold": 2,
+            "category_id": None,
+            "gst_rate": 18
+        }
+    )
+
+    assert response.status_code == 201, response.get_json()
+
+    product_id = response.get_json()["product"]["id"]
+
+    if stock > 0:
+        stock_response = client.post(
+            f"/products/{product_id}/stock-in",
+            headers=headers,
+            json={"quantity": stock}
+        )
+
+        assert stock_response.status_code == 200
+
+    return product_id
+
+
+def billing_get_stock(client, product_id):
+    response = client.get(f"/products/{product_id}")
+
+    assert response.status_code == 200
+
+    return response.get_json()["current_stock"]
+
+
+def test_create_sale_successfully():
+    app = create_app()
+    app.config["TESTING"] = True
+    client = app.test_client()
+
+    headers = billing_admin_login(client)
+
+    customer_id = billing_create_customer(client, headers)
+    product_id = billing_create_product(
+        client, headers, price=100, stock=10
+    )
+
+    response = client.post(
+        "/sales",
+        headers=headers,
+        json={
+            "customer_id": customer_id,
+            "place_of_supply": "Madhya Pradesh",
+            "items": [
+                {
+                    "product_id": product_id,
+                    "quantity": 2
+                }
+            ]
+        }
+    )
+
+    assert response.status_code == 201, response.get_json()
+
+    data = response.get_json()["sale"]
+
+    assert data["customer_id"] == customer_id
+    assert data["subtotal"] == "200.00"
+    assert data["total_gst"] == "36.00"
+    assert data["grand_total"] == "236.00"
+    assert data["tax_type"] == "INTRA_STATE"
+    assert data["invoice_number"].startswith("INV-")
+
+
+def test_sale_gst_calculation():
+    app = create_app()
+    client = app.test_client()
+
+    headers = billing_admin_login(client)
+
+    customer_id = billing_create_customer(client, headers)
+    product_id = billing_create_product(
+        client, headers, price=100, stock=5
+    )
+
+    response = client.post(
+        "/sales",
+        headers=headers,
+        json={
+            "customer_id": customer_id,
+            "place_of_supply": "Madhya Pradesh",
+            "items": [
+                {
+                    "product_id": product_id,
+                    "quantity": 2
+                }
+            ]
+        }
+    )
+
+    assert response.status_code == 201
+
+    sale = response.get_json()["sale"]
+    item = sale["items"][0]
+
+    assert Decimal(sale["subtotal"]) == Decimal("200.00")
+    assert Decimal(sale["cgst_amount"]) == Decimal("18.00")
+    assert Decimal(sale["sgst_amount"]) == Decimal("18.00")
+    assert Decimal(sale["igst_amount"]) == Decimal("0.00")
+    assert Decimal(sale["total_gst"]) == Decimal("36.00")
+    assert Decimal(sale["grand_total"]) == Decimal("236.00")
+
+    assert Decimal(item["gst_rate"]) == Decimal("18.00")
+    assert Decimal(item["taxable_amount"]) == Decimal("200.00")
+
+
+def test_sale_deducts_product_stock():
+    app = create_app()
+    client = app.test_client()
+
+    headers = billing_admin_login(client)
+
+    customer_id = billing_create_customer(client, headers)
+    product_id = billing_create_product(
+        client, headers, stock=10
+    )
+
+    response = client.post(
+        "/sales",
+        headers=headers,
+        json={
+            "customer_id": customer_id,
+            "place_of_supply": "Madhya Pradesh",
+            "items": [
+                {
+                    "product_id": product_id,
+                    "quantity": 3
+                }
+            ]
+        }
+    )
+
+    assert response.status_code == 201
+
+    assert billing_get_stock(client, product_id) == 7
+
+
+def test_sale_creates_inventory_out_transaction():
+    app = create_app()
+    client = app.test_client()
+
+    headers = billing_admin_login(client)
+
+    customer_id = billing_create_customer(client, headers)
+    product_id = billing_create_product(
+        client, headers, stock=10
+    )
+
+    response = client.post(
+        "/sales",
+        headers=headers,
+        json={
+            "customer_id": customer_id,
+            "place_of_supply": "Madhya Pradesh",
+            "items": [
+                {
+                    "product_id": product_id,
+                    "quantity": 2
+                }
+            ]
+        }
+    )
+
+    assert response.status_code == 201
+
+    history_response = client.get(
+        f"/inventory/transactions?product_id={product_id}&type=OUT",
+        headers=headers
+    )
+
+    assert history_response.status_code == 200
+
+    history = history_response.get_json()
+
+    assert len(history) >= 1
+    assert history[0]["type"] == "OUT"
+    assert history[0]["quantity"] == 2
+
+
+def test_sale_rejects_insufficient_stock():
+    app = create_app()
+    client = app.test_client()
+
+    headers = billing_admin_login(client)
+
+    customer_id = billing_create_customer(client, headers)
+    product_id = billing_create_product(
+        client, headers, stock=2
+    )
+
+    response = client.post(
+        "/sales",
+        headers=headers,
+        json={
+            "customer_id": customer_id,
+            "place_of_supply": "Madhya Pradesh",
+            "items": [
+                {
+                    "product_id": product_id,
+                    "quantity": 5
+                }
+            ]
+        }
+    )
+
+    assert response.status_code == 400
+
+    # Stock should remain unchanged
+    assert billing_get_stock(client, product_id) == 2
+
+
+def test_sale_rejects_invalid_customer():
+    app = create_app()
+    client = app.test_client()
+
+    headers = billing_admin_login(client)
+
+    product_id = billing_create_product(
+        client, headers, stock=5
+    )
+
+    response = client.post(
+        "/sales",
+        headers=headers,
+        json={
+            "customer_id": 99999999,
+            "place_of_supply": "Madhya Pradesh",
+            "items": [
+                {
+                    "product_id": product_id,
+                    "quantity": 1
+                }
+            ]
+        }
+    )
+
+    assert response.status_code in (400, 404)
+    assert billing_get_stock(client, product_id) == 5
+
+
+def test_sale_rejects_invalid_product():
+    app = create_app()
+    client = app.test_client()
+
+    headers = billing_admin_login(client)
+    customer_id = billing_create_customer(client, headers)
+
+    response = client.post(
+        "/sales",
+        headers=headers,
+        json={
+            "customer_id": customer_id,
+            "place_of_supply": "Madhya Pradesh",
+            "items": [
+                {
+                    "product_id": 99999999,
+                    "quantity": 1
+                }
+            ]
+        }
+    )
+
+    assert response.status_code in (400, 404)
+
+
+def test_sale_rejects_invalid_quantity():
+    app = create_app()
+    client = app.test_client()
+
+    headers = billing_admin_login(client)
+
+    customer_id = billing_create_customer(client, headers)
+    product_id = billing_create_product(
+        client, headers, stock=5
+    )
+
+    for quantity in [0, -1]:
+        response = client.post(
+            "/sales",
+            headers=headers,
+            json={
+                "customer_id": customer_id,
+                "place_of_supply": "Madhya Pradesh",
+                "items": [
+                    {
+                        "product_id": product_id,
+                        "quantity": quantity
+                    }
+                ]
+            }
+        )
+
+        assert response.status_code == 400
+
+    assert billing_get_stock(client, product_id) == 5
+
+
+def test_sale_rejects_wrong_place_of_supply():
+    app = create_app()
+    client = app.test_client()
+
+    headers = billing_admin_login(client)
+
+    customer_id = billing_create_customer(client, headers)
+    product_id = billing_create_product(
+        client, headers, stock=5
+    )
+
+    response = client.post(
+        "/sales",
+        headers=headers,
+        json={
+            "customer_id": customer_id,
+            "place_of_supply": "Maharashtra",
+            "items": [
+                {
+                    "product_id": product_id,
+                    "quantity": 1
+                }
+            ]
+        }
+    )
+
+    assert response.status_code == 400
+    assert billing_get_stock(client, product_id) == 5
+
+
+def test_failed_multi_product_sale_does_not_deduct_stock():
+    app = create_app()
+    client = app.test_client()
+
+    headers = billing_admin_login(client)
+
+    customer_id = billing_create_customer(client, headers)
+
+    # First product has sufficient stock
+    product_one = billing_create_product(
+        client, headers, stock=10
+    )
+
+    # Second product has insufficient stock
+    product_two = billing_create_product(
+        client, headers, stock=1
+    )
+
+    response = client.post(
+        "/sales",
+        headers=headers,
+        json={
+            "customer_id": customer_id,
+            "place_of_supply": "Madhya Pradesh",
+            "items": [
+                {
+                    "product_id": product_one,
+                    "quantity": 2
+                },
+                {
+                    "product_id": product_two,
+                    "quantity": 5
+                }
+            ]
+        }
+    )
+
+    assert response.status_code == 400
+
+    # Neither product should lose stock
+    assert billing_get_stock(client, product_one) == 10
+    assert billing_get_stock(client, product_two) == 1
+
+
+def test_get_sale_details():
+    app = create_app()
+    client = app.test_client()
+
+    headers = billing_admin_login(client)
+
+    customer_id = billing_create_customer(client, headers)
+    product_id = billing_create_product(
+        client, headers, stock=5
+    )
+
+    create_response = client.post(
+        "/sales",
+        headers=headers,
+        json={
+            "customer_id": customer_id,
+            "place_of_supply": "Madhya Pradesh",
+            "items": [
+                {
+                    "product_id": product_id,
+                    "quantity": 1
+                }
+            ]
+        }
+    )
+
+    assert create_response.status_code == 201
+
+    sale_id = create_response.get_json()["sale"]["id"]
+
+    response = client.get(
+        f"/sales/{sale_id}",
+        headers=headers
+    )
+
+    assert response.status_code == 200
+
+    sale = response.get_json()["sale"]
+
+    assert sale["id"] == sale_id
+    assert sale["customer"]["id"] == customer_id
+    assert len(sale["items"]) == 1
+
+
+def test_get_sales_history():
+    app = create_app()
+    client = app.test_client()
+
+    headers = billing_admin_login(client)
+
+    response = client.get(
+        "/sales",
+        headers=headers
+    )
+
+    assert response.status_code == 200
+
+    data = response.get_json()
+
+    assert "sales" in data
+    assert "pagination" in data
+    assert isinstance(data["sales"], list)
+
+
+def test_get_nonexistent_invoice():
+    app = create_app()
+    client = app.test_client()
+
+    headers = billing_admin_login(client)
+
+    response = client.get(
+        "/sales/99999999",
+        headers=headers
+    )
+
+    assert response.status_code == 404

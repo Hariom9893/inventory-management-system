@@ -23,7 +23,12 @@ class Product(db.Model):
     price = db.Column(db.Numeric(10, 2), nullable=False)
     current_stock = db.Column(db.Integer, nullable=False, default=0)
     low_stock_threshold = db.Column(db.Integer, nullable=False, default=10)
-
+    gst_rate = db.Column(
+    db.Numeric(5, 2),
+    nullable=False,
+    default=18.00,
+    server_default="18.00"
+    )
     category_id = db.Column(
         db.Integer,
         db.ForeignKey("categories.id"),

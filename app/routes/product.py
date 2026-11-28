@@ -1,15 +1,44 @@
+
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
+
 from ..extensions import db
 from ..models import Product, Category, InventoryTransaction
 from .auth import admin_required
+
 product_bp = Blueprint("product", __name__)
+
+
+def validate_gst_rate(gst_rate):
+    """Validate GST rate as a number between 0 and 100."""
+    if (
+        isinstance(gst_rate, bool)
+        or not isinstance(gst_rate, (int, float))
+        or not 0 <= gst_rate <= 100
+    ):
+        return False
+
+    return True
+
+
+def serialize_product(product):
+    """Return consistent product data for API responses."""
+    return {
+        "id": product.id,
+        "name": product.name,
+        "sku": product.sku,
+        "description": product.description,
+        "price": float(product.price),
+        "gst_rate": float(product.gst_rate),
+        "current_stock": product.current_stock,
+        "low_stock_threshold": product.low_stock_threshold,
+        "category_id": product.category_id,
+    }
 
 
 @product_bp.route("/products", methods=["POST"])
 @admin_required()
 def create_product():
-
     data = request.get_json(silent=True)
 
     if not data:
@@ -19,6 +48,7 @@ def create_product():
     sku = data.get("sku")
     description = data.get("description")
     price = data.get("price")
+    gst_rate = data.get("gst_rate", 18.00)
     low_stock_threshold = data.get("low_stock_threshold")
     category_id = data.get("category_id")
 
@@ -29,14 +59,19 @@ def create_product():
         }, 400
 
     # Price validation
-    if not isinstance(price, (int, float)) or isinstance(price, bool):
-        return {
-            "error": "Price must be a number"
-        }, 400
+    if (
+        isinstance(price, bool)
+        or not isinstance(price, (int, float))
+    ):
+        return {"error": "Price must be a number"}, 400
 
     if price < 0:
+        return {"error": "Price cannot be negative"}, 400
+
+    # GST validation
+    if not validate_gst_rate(gst_rate):
         return {
-            "error": "Price cannot be negative"
+            "error": "GST rate must be a number between 0 and 100"
         }, 400
 
     # SKU uniqueness
@@ -66,7 +101,6 @@ def create_product():
 
     # Category validation
     if category_id is not None:
-
         if (
             not isinstance(category_id, int)
             or isinstance(category_id, bool)
@@ -78,9 +112,7 @@ def create_product():
         category = db.session.get(Category, category_id)
 
         if not category:
-            return {
-                "error": "Category not found"
-            }, 404
+            return {"error": "Category not found"}, 404
 
     # Create product
     product = Product(
@@ -88,46 +120,43 @@ def create_product():
         sku=sku,
         description=description,
         price=price,
+        gst_rate=gst_rate,
         current_stock=0,
         low_stock_threshold=low_stock_threshold,
-        category_id=category_id
+        category_id=category_id,
     )
 
-    db.session.add(product)
-    db.session.commit()
+    try:
+        db.session.add(product)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return {
+            "error": "Product creation failed. Check the submitted data."
+        }, 500
 
     return {
         "message": "Product created successfully",
-        "product": {
-            "id": product.id,
-            "name": product.name,
-            "sku": product.sku,
-            "description": product.description,
-            "price": float(product.price),
-            "current_stock": product.current_stock,
-            "low_stock_threshold": product.low_stock_threshold,
-            "category_id": product.category_id
-        }
+        "product": serialize_product(product),
     }, 201
 
 
 @product_bp.route("/products", methods=["GET"])
 def display_product():
-
     query = Product.query
 
-    # 1. Search by product name or SKU
+    # Search by product name or SKU
     search = request.args.get("search", "").strip()
 
     if search:
         query = query.filter(
             db.or_(
                 Product.name.ilike(f"%{search}%"),
-                Product.sku.ilike(f"%{search}%")
+                Product.sku.ilike(f"%{search}%"),
             )
         )
 
-    # 2. Filter by category ID
+    # Filter by category ID
     category_id = request.args.get("category_id", type=int)
 
     if category_id is not None:
@@ -136,7 +165,7 @@ def display_product():
 
         query = query.filter(Product.category_id == category_id)
 
-    # 3. Filter low-stock products
+    # Filter low-stock products
     low_stock = request.args.get("low_stock")
 
     if low_stock is not None:
@@ -152,7 +181,7 @@ def display_product():
                 Product.current_stock > Product.low_stock_threshold
             )
 
-    # 4. Pagination validation
+    # Pagination validation
     page = request.args.get("page", default=1, type=int)
     per_page = request.args.get("per_page", default=10, type=int)
 
@@ -162,10 +191,10 @@ def display_product():
     if per_page < 1 or per_page > 100:
         return {"error": "per_page must be between 1 and 100"}, 400
 
-    # 5. Total count before pagination
+    # Total count before pagination
     total = query.count()
 
-    # 6. Fetch requested page
+    # Fetch requested page
     products = (
         query.order_by(Product.id.asc())
         .offset((page - 1) * per_page)
@@ -173,19 +202,7 @@ def display_product():
         .all()
     )
 
-    result = []
-
-    for product in products:
-        result.append({
-            "id": product.id,
-            "name": product.name,
-            "sku": product.sku,
-            "description": product.description,
-            "price": float(product.price),
-            "current_stock": product.current_stock,
-            "low_stock_threshold": product.low_stock_threshold,
-            "category_id": product.category_id
-        })
+    result = [serialize_product(product) for product in products]
 
     return jsonify({
         "products": result,
@@ -193,36 +210,24 @@ def display_product():
             "page": page,
             "per_page": per_page,
             "total": total,
-            "total_pages": (total + per_page - 1) // per_page
-        }
+            "total_pages": (total + per_page - 1) // per_page,
+        },
     }), 200
 
 
 @product_bp.route("/products/<int:id>", methods=["GET"])
 def get_product_by_id(id):
-
-    product = Product.query.filter_by(id=id).first()
+    product = db.session.get(Product, id)
 
     if not product:
         return {"error": "Product not found"}, 404
 
-    result = {
-        "id": product.id,
-        "name": product.name,
-        "sku": product.sku,
-        "description": product.description,
-        "price": float(product.price),
-        "current_stock": product.current_stock,
-        "low_stock_threshold": product.low_stock_threshold,
-        "category_id": product.category_id
-    }
+    return jsonify(serialize_product(product)), 200
 
-    return jsonify(result), 200
 
 @product_bp.route("/products/<int:id>", methods=["PUT"])
 @admin_required()
 def update_product(id):
-
     data = request.get_json(silent=True)
 
     if not data:
@@ -248,17 +253,29 @@ def update_product(id):
     low_stock_threshold = data.get("low_stock_threshold", 10)
     category_id = data.get("category_id")
 
+    # If GST is omitted, preserve the current rate
+    gst_rate = data.get("gst_rate", float(product.gst_rate))
+
     # Price validation
-    if isinstance(price, bool) or not isinstance(price, (int, float)):
+    if (
+        isinstance(price, bool)
+        or not isinstance(price, (int, float))
+    ):
         return {"error": "Price must be a number"}, 400
 
     if price < 0:
         return {"error": "Price cannot be negative"}, 400
 
+    # GST validation
+    if not validate_gst_rate(gst_rate):
+        return {
+            "error": "GST rate must be a number between 0 and 100"
+        }, 400
+
     # SKU uniqueness (exclude current product)
     existing_product = Product.query.filter(
         Product.sku == sku,
-        Product.id != id
+        Product.id != id,
     ).first()
 
     if existing_product:
@@ -280,7 +297,6 @@ def update_product(id):
 
     # Category validation
     if category_id is not None:
-
         if (
             not isinstance(category_id, int)
             or isinstance(category_id, bool)
@@ -299,46 +315,50 @@ def update_product(id):
     product.sku = sku
     product.description = description
     product.price = price
+    product.gst_rate = gst_rate
     product.low_stock_threshold = low_stock_threshold
     product.category_id = category_id
 
-    db.session.commit()
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return {
+            "error": "Product update failed. Check the submitted data."
+        }, 500
 
     return {
         "message": "Product updated successfully",
-        "product": {
-            "id": product.id,
-            "name": product.name,
-            "sku": product.sku,
-            "description": product.description,
-            "price": float(product.price),
-            "current_stock": product.current_stock,
-            "low_stock_threshold": product.low_stock_threshold,
-            "category_id": product.category_id
-        }
+        "product": serialize_product(product),
     }, 200
 
 
 @product_bp.route("/products/<int:id>", methods=["DELETE"])
 @admin_required()
 def delete_product(id):
-
     product = db.session.get(Product, id)
 
     if not product:
         return {"error": "Product not found"}, 404
 
     existing_transactions = InventoryTransaction.query.filter_by(
-    product_id=id
+        product_id=id
     ).first()
 
     if existing_transactions:
         return {
-            "error": "Cannot delete product because inventory transaction history exists"
+            "error": (
+                "Cannot delete product because inventory "
+                "transaction history exists"
+            )
         }, 409
 
-    db.session.delete(product)
-    db.session.commit()
+    try:
+        db.session.delete(product)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return {"error": "Product deletion failed"}, 500
 
     return {"message": "Product deleted successfully"}, 200
 
@@ -346,7 +366,6 @@ def delete_product(id):
 @product_bp.route("/products/<int:id>/stock-in", methods=["POST"])
 @admin_required()
 def stock_in(id):
-
     data = request.get_json(silent=True)
 
     if not data:
@@ -373,7 +392,7 @@ def stock_in(id):
                     Product.current_stock:
                         Product.current_stock + quantity
                 },
-                synchronize_session=False
+                synchronize_session=False,
             )
         )
 
@@ -385,7 +404,7 @@ def stock_in(id):
             product_id=id,
             user_id=user_id,
             type="IN",
-            quantity=quantity
+            quantity=quantity,
         )
 
         db.session.add(transaction)
@@ -404,16 +423,13 @@ def stock_in(id):
         "message": "Stock added successfully",
         "product_id": id,
         "quantity_added": quantity,
-        "current_stock": current_stock
+        "current_stock": current_stock,
     }, 200
-
-
 
 
 @product_bp.route("/products/<int:id>/stock-out", methods=["POST"])
 @admin_required()
 def stock_out(id):
-
     data = request.get_json(silent=True)
 
     if not data:
@@ -431,19 +447,19 @@ def stock_out(id):
     user_id = int(get_jwt_identity())
 
     try:
-        # Atomic update: stock sufficient ho tabhi decrement hoga
+        # Atomic decrement only if sufficient stock exists
         result = (
             db.session.query(Product)
             .filter(
                 Product.id == id,
-                Product.current_stock >= quantity
+                Product.current_stock >= quantity,
             )
             .update(
                 {
                     Product.current_stock:
                         Product.current_stock - quantity
                 },
-                synchronize_session=False
+                synchronize_session=False,
             )
         )
 
@@ -461,7 +477,7 @@ def stock_out(id):
             product_id=id,
             user_id=user_id,
             type="OUT",
-            quantity=quantity
+            quantity=quantity,
         )
 
         db.session.add(transaction)
@@ -480,14 +496,13 @@ def stock_out(id):
         "message": "Stock issued successfully",
         "product_id": id,
         "quantity_removed": quantity,
-        "current_stock": current_stock
+        "current_stock": current_stock,
     }, 200
 
 
 @product_bp.route("/products/low-stock", methods=["GET"])
 @jwt_required()
 def get_low_stock_products():
-
     products = Product.query.filter(
         Product.current_stock <= Product.low_stock_threshold
     ).all()
@@ -500,7 +515,8 @@ def get_low_stock_products():
             "name": product.name,
             "sku": product.sku,
             "current_stock": product.current_stock,
-            "low_stock_threshold": product.low_stock_threshold
+            "low_stock_threshold": product.low_stock_threshold,
+            "gst_rate": float(product.gst_rate),
         })
 
     return jsonify(result), 200
