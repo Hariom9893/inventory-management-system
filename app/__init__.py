@@ -51,10 +51,15 @@ def create_app():
         )
 
         app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
-            "connect_args": {
-                "ssl": {"check_hostname": True}
-            }
-        }
+    "connect_args": {
+        "ssl": {"check_hostname": True}
+    },
+    "pool_pre_ping": True,
+    "pool_recycle": 280,
+    "pool_size": 3,
+    "max_overflow": 2,
+    "pool_timeout": 20,
+}
 
     else:
         database_url = URL.create(
